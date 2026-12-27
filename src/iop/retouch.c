@@ -31,6 +31,7 @@
 #include "develop/imageop_gui.h"
 #include "develop/masks.h"
 #include "develop/tiling.h"
+#include "iop/gaussian_elimination.h"
 #include "iop/iop_api.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/accelerators.h"
@@ -47,6 +48,11 @@ DT_MODULE_INTROSPECTION(3, dt_iop_retouch_params_t)
 
 #define RETOUCH_PREVIEW_LVL_MIN -3.0f
 #define RETOUCH_PREVIEW_LVL_MAX 3.0f
+
+// size of the shape cloning a dust spot away, relative to the radius of the spot
+#define DUST_MASK_RADIUS 1.5f
+#define DUST_MASK_BORDER 0.8f
+#define DUST_MASK_TOTAL (DUST_MASK_RADIUS + DUST_MASK_BORDER)
 
 typedef enum dt_iop_retouch_drag_types_t {
   DT_IOP_RETOUCH_WDBAR_DRAG_TOP = 1,
@@ -95,6 +101,21 @@ typedef struct retouch_user_data_t
   gboolean mask_display;
   gboolean suppress_mask;
 } retouch_user_data_t;
+
+typedef enum dt_iop_retouch_dust_state_t {
+  DT_IOP_RETOUCH_DUST_IDLE = 0,
+  DT_IOP_RETOUCH_DUST_REQUESTED = 1, // the preview pipe has to run the detection
+  DT_IOP_RETOUCH_DUST_RUNNING = 2,
+  DT_IOP_RETOUCH_DUST_DONE = 3       // the GUI has to create the shapes
+} dt_iop_retouch_dust_state_t;
+
+typedef struct rt_dust_spot_t
+{
+  float center[2];
+  float source[2]; // center of the area to clone from
+  float radius;
+  float strength;  // response of the blob filter, used to rank the spots
+} rt_dust_spot_t;
 
 typedef struct dt_iop_retouch_params_t
 {
@@ -170,6 +191,12 @@ typedef struct dt_iop_retouch_gui_data_t
   GtkWidget *sl_fill_brightness;
 
   GtkWidget *sl_mask_opacity; // draw mask opacity
+
+  GtkWidget *bt_dust; // detect dust spots and clone them away
+  // written by the preview pipe, protected by the GUI critical section
+  dt_iop_retouch_dust_state_t dust_state;
+  int dust_count;
+  rt_dust_spot_t dust_spots[RETOUCH_NO_FORMS]; // in the coordinates of the mask shapes
 } dt_iop_retouch_gui_data_t;
 
 typedef struct dt_iop_retouch_params_t dt_iop_retouch_data_t;
@@ -2096,6 +2123,100 @@ static void rt_select_algorithm_callback(GtkGestureSingle *gesture,
   }
 }
 
+static void rt_dust_callback(GtkButton *button,
+                             dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+
+  dt_iop_retouch_gui_data_t *g = self->gui_data;
+
+  if(!rt_allow_create_form(self))
+  {
+    dt_control_log(_("the maximum number of shapes is reached"));
+    return;
+  }
+
+  if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
+  dt_iop_request_focus(self);
+  dt_iop_color_picker_reset(self, TRUE);
+  rt_reset_form_creation(NULL, self);
+
+  dt_iop_gui_enter_critical_section(self);
+  g->dust_state = DT_IOP_RETOUCH_DUST_REQUESTED;
+  dt_iop_gui_leave_critical_section(self);
+
+  dt_dev_reprocess_preview(self->dev, self->iop_order);
+}
+
+// the preview pipe has looked for dust spots, turn them into clone shapes
+static void rt_preview_pipe_finished_callback(gpointer instance,
+                                              dt_iop_module_t *self)
+{
+  dt_iop_retouch_params_t *p = self->params;
+  dt_iop_retouch_gui_data_t *g = self->gui_data;
+  if(!g) return;
+
+  dt_iop_gui_enter_critical_section(self);
+  const gboolean done = g->dust_state == DT_IOP_RETOUCH_DUST_DONE;
+  if(done) g->dust_state = DT_IOP_RETOUCH_DUST_IDLE;
+  dt_iop_gui_leave_critical_section(self);
+
+  // from here on the pipe leaves the spots alone, until the next request
+  if(!done || !self->enabled) return;
+
+  dt_develop_t *dev = self->dev;
+  int added = 0;
+  for(int i = 0; i < RETOUCH_NO_FORMS && added < g->dust_count; i++)
+  {
+    if(dt_is_valid_maskid(p->rt_forms[i].formid)) continue;
+
+    dt_masks_form_t *form = dt_masks_create(DT_MASKS_CIRCLE | DT_MASKS_CLONE);
+    dt_masks_point_circle_t *circle = calloc(1, sizeof(dt_masks_point_circle_t));
+    if(!form || !circle)
+    {
+      free(circle);
+      dt_masks_free_form(form);
+      break;
+    }
+
+    const rt_dust_spot_t *const spot = g->dust_spots + added;
+    circle->center[0] = spot->center[0];
+    circle->center[1] = spot->center[1];
+    circle->radius = DUST_MASK_RADIUS * spot->radius;
+    circle->border = DUST_MASK_BORDER * spot->radius;
+    form->points = g_list_append(form->points, circle);
+    form->source[0] = spot->source[0];
+    form->source[1] = spot->source[1];
+
+    // new ids derive from the time, a previous session may have used them
+    while(dt_masks_get_from_id(dev, form->formid)) form->formid++;
+    dt_masks_assign_unique_name(dev, form);
+    dev->forms = g_list_append(dev->forms, form);
+    dt_masks_group_insert_point(dev, self, form)->opacity = 1.0f;
+
+    memset(&p->rt_forms[i], 0, sizeof(p->rt_forms[i]));
+    p->rt_forms[i].formid = form->formid;
+    p->rt_forms[i].scale = 0;
+    p->rt_forms[i].algorithm = DT_IOP_RETOUCH_CLONE;
+    p->rt_forms[i].distort_mode = 2;
+    added++;
+  }
+
+  if(added == 0)
+  {
+    dt_control_log(_("no dust spots found"));
+    return;
+  }
+
+  // a single history item for all the shapes, so that one undo removes them
+  dt_dev_add_masks_history_item(dev, self, TRUE);
+  if(dt_iop_has_focus(self)) dt_masks_set_edit_mode(self, DT_MASKS_EDIT_FULL);
+  dt_masks_iop_update(self);
+
+  dt_control_log(ngettext("%d dust spot cloned away",
+                          "%d dust spots cloned away", added), added);
+}
+
 static void rt_showmask_callback(GtkGestureSingle *gesture,
                                  int n_press,
                                  double x,
@@ -2467,6 +2588,8 @@ void change_image(dt_iop_module_t *self)
     g->displayed_wavelet_scale = 0;
     g->first_scale_visible = RETOUCH_MAX_SCALES + 1;
 
+    g->dust_state = DT_IOP_RETOUCH_DUST_IDLE;
+
     g->preview_auto_levels = 0;
     g->preview_levels[0] = RETOUCH_PREVIEW_LVL_MIN;
     g->preview_levels[1] = 0.f;
@@ -2554,6 +2677,15 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->bt_fill , dt_buf_printf(b, "%s\n%s\n%s", _("activate fill tool"), c, s));
   gtk_widget_set_tooltip_text(g->bt_clone, dt_buf_printf(b, "%s\n%s\n%s", _("activate cloning tool"), c, s));
   gtk_widget_set_tooltip_text(g->bt_heal , dt_buf_printf(b, "%s\n%s\n%s", _("activate healing tool"), c, s));
+
+  // dust spots
+  g->bt_dust = dt_iop_button_new(self, N_("remove dust spots"),
+                                 G_CALLBACK(rt_dust_callback), FALSE, 0, 0,
+                                 NULL, 0, NULL);
+  gtk_widget_set_tooltip_text
+    (g->bt_dust,
+     _("detect the dark spots that sensor dust leaves in smooth areas like the sky,\n"
+       "and add a circle that clones each of them away"));
 
   // wavelet decompose bar labels
   GtkWidget *grid_wd_labels = gtk_grid_new();
@@ -2740,7 +2872,7 @@ void gui_init(dt_iop_module_t *self)
   // start building top level widget
   self->widget = dt_gui_vbox
     (dt_ui_section_label_new(C_("section", "retouch tools")),
-     hbox_shapes, hbox_algo,
+     hbox_shapes, hbox_algo, g->bt_dust,
      dt_ui_section_label_new(C_("section", "wavelet decompose")),
      grid_wd_labels, g->wd_bar,
      dt_gui_hbox(scale_start, dt_gui_expand(scale_middle), dt_gui_expand(scale_end)),
@@ -2750,6 +2882,7 @@ void gui_init(dt_iop_module_t *self)
 
   /* add signal handler for preview pipe finish to redraw the preview */
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, rt_develop_ui_pipe_finished_callback);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, rt_preview_pipe_finished_callback);
 }
 
 void gui_reset(dt_iop_module_t *self)
@@ -3277,7 +3410,6 @@ static void rt_adjust_levels(dt_iop_module_t *self,
 
 #undef RT_WDBAR_INSET
 
-#undef RETOUCH_NO_FORMS
 #undef RETOUCH_MAX_SCALES
 #undef RETOUCH_NO_SCALES
 
@@ -3951,6 +4083,536 @@ static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int s
   }
 }
 
+//---------------------------------------------------------------------------------
+// dust spots detection
+//---------------------------------------------------------------------------------
+
+// radii of the blob filters, in pixels of the preview pipe: DUST_SCALES steps of a
+// third of an octave, starting at DUST_MIN_RADIUS
+#define DUST_SCALES 9
+#define DUST_MIN_RADIUS 2.0f
+#define DUST_SECTORS 8
+// how much a spot has to stand out from the texture around it. small blobs are
+// frequent in noise and picture content, so more is asked from those
+#define DUST_CONTRAST(radius) (6.5f * MAX(1.0f, 4.0f / (radius)))
+
+static inline float _dust_radius(const int scale)
+{
+  return DUST_MIN_RADIUS * exp2f(scale / 3.0f);
+}
+
+static int _dust_compare_floats(const void *a, const void *b)
+{
+  const float fa = *(const float *)a;
+  const float fb = *(const float *)b;
+  return (fa > fb) - (fa < fb);
+}
+
+static int _dust_compare_strength(const void *a, const void *b)
+{
+  const float sa = ((const rt_dust_spot_t *)a)->strength;
+  const float sb = ((const rt_dust_spot_t *)b)->strength;
+  return (sa < sb) - (sa > sb);
+}
+
+// reorders the values
+static float _dust_median(float *const values, const int count)
+{
+  qsort(values, count, sizeof(float), _dust_compare_floats);
+  return values[count / 2];
+}
+
+// sums for the least squares fit of the plane v = c[0] + c[1] * dx + c[2] * dy
+typedef struct _dust_plane_t
+{
+  double A[9];
+  double b[3];
+} _dust_plane_t;
+
+static inline void _dust_plane_add(_dust_plane_t *const plane,
+                                   const float dx,
+                                   const float dy,
+                                   const float v)
+{
+  const double p[3] = { 1.0, dx, dy };
+  for(int i = 0; i < 3; i++)
+  {
+    for(int j = 0; j < 3; j++) plane->A[3 * i + j] += p[i] * p[j];
+    plane->b[i] += p[i] * v;
+  }
+}
+
+// the coefficients end up in plane->b
+static gboolean _dust_plane_solve(_dust_plane_t *const plane)
+{
+  return gauss_solve(plane->A, plane->b, 3);
+}
+
+static inline float _dust_plane_eval(const _dust_plane_t *const plane,
+                                     const float dx,
+                                     const float dy)
+{
+  return plane->b[0] + plane->b[1] * dx + plane->b[2] * dy;
+}
+
+// tell a dust spot from picture content: it is round, darker than its
+// surroundings on all sides, and those surroundings are smooth
+static gboolean _dust_is_spot(const float *const restrict lum,
+                              const float *const restrict response,
+                              const int width,
+                              const int height,
+                              const int cx,
+                              const int cy,
+                              const float radius,
+                              const float min_depth)
+{
+  const float outer = 3.0f * radius + 1.0f;
+  const float inner = 1.8f * radius + 0.5f;
+  const int reach = ceilf(outer);
+  const int x0 = MAX(cx - reach, 0), x1 = MIN(cx + reach, width - 1);
+  const int y0 = MAX(cy - reach, 0), y1 = MIN(cy + reach, height - 1);
+  const size_t size = (size_t)(x1 - x0 + 1) * (y1 - y0 + 1);
+
+  gboolean is_spot = FALSE;
+  float *const buf = dt_alloc_align_float(5 * size);
+  if(!buf) return FALSE;
+
+  float *const ring_dx = buf;
+  float *const ring_dy = buf + size;
+  float *const ring_v = buf + 2 * size;
+  float *const ring_res = buf + 3 * size;
+  float *const tmp = buf + 4 * size;
+  int count = 0;
+
+  for(int y = y0; y <= y1; y++)
+    for(int x = x0; x <= x1; x++)
+    {
+      const float dx = x - cx, dy = y - cy;
+      const float dist = dt_fast_hypotf(dx, dy);
+      if(dist <= inner || dist > outer) continue;
+      ring_dx[count] = dx;
+      ring_dy[count] = dy;
+      ring_v[count++] = lum[(size_t)y * width + x];
+    }
+
+  // background: a plane fitted to the ring around the spot. outliers are
+  // trimmed, as the ring may touch a neighboring spot or the edge of a cloud
+  _dust_plane_t plane = { 0 };
+  float limit = FLT_MAX;
+  float noise = 0.0f;
+  int used = 0;
+  for(int iter = 0; iter < 5; iter++)
+  {
+    _dust_plane_t fit = { 0 };
+    used = 0;
+    double sum2 = 0.0;
+    for(int i = 0; i < count; i++)
+    {
+      if(iter > 0 && fabsf(ring_res[i]) >= limit) continue;
+      _dust_plane_add(&fit, ring_dx[i], ring_dy[i], ring_v[i]);
+      if(iter > 0) sum2 += sqf(ring_res[i]);
+      used++;
+    }
+    if(used < 12) goto end;
+    noise = sqrt(sum2 / used);
+    if(iter == 4) break;
+
+    if(!_dust_plane_solve(&fit)) goto end;
+    plane = fit;
+
+    for(int i = 0; i < count; i++)
+      tmp[i] = ring_res[i] = ring_v[i] - _dust_plane_eval(&plane, ring_dx[i], ring_dy[i]);
+    const float median = _dust_median(tmp, count);
+    for(int i = 0; i < count; i++) tmp[i] = fabsf(ring_res[i] - median);
+    limit = 2.5f * (1.4826f * _dust_median(tmp, count) + 1e-4f);
+  }
+  if(used < 0.7f * count || noise > 0.05f) goto end;
+
+  float core = 0.0f;
+  int core_count = 0;
+  float body[DUST_SECTORS] = { 0.0f };
+  int body_count[DUST_SECTORS] = { 0 };
+  for(int y = y0; y <= y1; y++)
+    for(int x = x0; x <= x1; x++)
+    {
+      const float dx = x - cx, dy = y - cy;
+      const float dist = dt_fast_hypotf(dx, dy);
+      if(dist > MAX(radius, 1.5f)) continue;
+      const float depth = _dust_plane_eval(&plane, dx, dy) - lum[(size_t)y * width + x];
+      if(dist <= MAX(0.7f * radius, 1.0f))
+      {
+        core += depth;
+        core_count++;
+      }
+      if(dist > 0.3f * radius)
+      {
+        const int sector =
+          (int)((atan2f(dy, dx) + M_PI_F) * DUST_SECTORS / (2.0f * M_PI_F)) % DUST_SECTORS;
+        body[sector] += depth;
+        body_count[sector]++;
+      }
+    }
+  const float depth = core / core_count;
+  if(depth < min_depth || noise > 0.3f * depth) goto end;
+
+  int dark_sectors = 0;
+  for(int sector = 0; sector < DUST_SECTORS; sector++)
+  {
+    // dark in all directions, or it is a line or an edge
+    if(body_count[sector] && body[sector] < 0.35f * depth * body_count[sector]) goto end;
+
+    int n = 0;
+    for(int i = 0; i < count; i++)
+    {
+      const int s = (int)((atan2f(ring_dy[i], ring_dx[i]) + M_PI_F)
+                          * DUST_SECTORS / (2.0f * M_PI_F)) % DUST_SECTORS;
+      if(s == sector) tmp[n++] = ring_res[i];
+    }
+    if(n == 0) continue;
+    const float median = _dust_median(tmp, n);
+    // a neighboring spot darkens up to two sectors
+    if(fabsf(median) > 0.35f * depth && (median > 0.0f || ++dark_sectors > 2)) goto end;
+  }
+
+  // the spot has to stand out from the texture of the wider surroundings,
+  // otherwise all the dents in snow, foliage or clouds would qualify
+  {
+    const int wide = ceilf(7.0f * radius);
+    const int step = MAX(1, (int)(radius / 2.0f));
+    int n = 0;
+    float *const texture = dt_alloc_align_float((size_t)sqf(2 * wide / step + 1));
+    if(!texture) goto end;
+    for(int y = cy - wide; y <= cy + wide; y += step)
+      for(int x = cx - wide; x <= cx + wide; x += step)
+        if(x >= 0 && y >= 0 && x < width && y < height)
+          texture[n++] = fabsf(response[(size_t)y * width + x]);
+    is_spot = response[(size_t)cy * width + cx] > DUST_CONTRAST(radius) * _dust_median(texture, n);
+    dt_free_align(texture);
+  }
+
+end:
+  dt_free_align(buf);
+  return is_spot;
+}
+
+static gboolean _dust_covered(const rt_dust_spot_t *const spots,
+                              const int count,
+                              const int skip,
+                              const float x,
+                              const float y,
+                              const float margin)
+{
+  for(int i = 0; i < count; i++)
+    if(i != skip
+       && dt_fast_hypotf(spots[i].center[0] - x, spots[i].center[1] - y)
+            < 1.5f * spots[i].radius + margin)
+      return TRUE;
+  return FALSE;
+}
+
+// look for the area nearby that fits best: it has to continue the surroundings
+// of the spot without a seam, and match the expected background inside
+static gboolean _dust_find_source(const float *const restrict in,
+                                  const int width,
+                                  const int height,
+                                  rt_dust_spot_t *const spots,
+                                  const int count,
+                                  const int index)
+{
+  rt_dust_spot_t *const spot = spots + index;
+  const int cx = spot->center[0], cy = spot->center[1];
+  const float total = DUST_MASK_TOTAL * spot->radius;
+  const float seam = 1.7f * spot->radius;
+  const int reach = ceilf(1.25f * total);
+  const int side = 2 * reach + 1;
+
+  // expected colors, the 4th channel being the weight
+  float *const want = dt_alloc_align_float((size_t)4 * side * side);
+  if(!want) return FALSE;
+
+  _dust_plane_t planes[3] = { { { 0 } } };
+  for(int dy = -reach; dy <= reach; dy++)
+    for(int dx = -reach; dx <= reach; dx++)
+    {
+      float *const w = want + (size_t)4 * ((dy + reach) * side + dx + reach);
+      const int x = cx + dx, y = cy + dy;
+      const float dist = dt_fast_hypotf(dx, dy);
+      w[3] = 0.0f;
+      if(x < 0 || y < 0 || x >= width || y >= height || dist > reach) continue;
+      if(dist > seam)
+      {
+        if(_dust_covered(spots, count, index, x, y, 0.0f)) continue;
+        const float *const px = in + 4 * ((size_t)y * width + x);
+        for(int c = 0; c < 3; c++)
+        {
+          w[c] = px[c];
+          _dust_plane_add(&planes[c], dx, dy, px[c]);
+        }
+      }
+      w[3] = 1.0f;
+    }
+
+  gboolean found = FALSE;
+  for(int c = 0; c < 3; c++)
+    if(!_dust_plane_solve(&planes[c])) goto end;
+
+  for(int dy = -reach; dy <= reach; dy++)
+    for(int dx = -reach; dx <= reach; dx++)
+    {
+      if(dt_fast_hypotf(dx, dy) > seam) continue;
+      float *const w = want + (size_t)4 * ((dy + reach) * side + dx + reach);
+      for_three_channels(c) w[c] = _dust_plane_eval(&planes[c], dx, dy);
+    }
+
+  const int margin = ceilf(total);
+  float best = FLT_MAX;
+  for(float dist = 2.0f * total + 1.0f; dist <= 8.0f * total; dist += 0.5f * total)
+    for(int a = 0; a < 32; a++)
+    {
+      const float angle = a * 2.0f * M_PI_F / 32.0f;
+      const int ox = roundf(dist * cosf(angle)), oy = roundf(dist * sinf(angle));
+      const int sx = cx + ox, sy = cy + oy;
+      if(sx < margin || sy < margin || sx >= width - margin || sy >= height - margin
+         || _dust_covered(spots, count, -1, sx, sy, total))
+        continue;
+
+      float cost = 0.0f;
+      int n = 0;
+      for(int dy = -reach; dy <= reach; dy++)
+        for(int dx = -reach; dx <= reach; dx++)
+        {
+          const float *const w = want + (size_t)4 * ((dy + reach) * side + dx + reach);
+          const int x = sx + dx, y = sy + dy;
+          if(w[3] == 0.0f || x < 0 || y < 0 || x >= width || y >= height) continue;
+          const float *const px = in + 4 * ((size_t)y * width + x);
+          for(int c = 0; c < 3; c++) cost += sqf(px[c] - w[c]);
+          n++;
+        }
+      if(n > 0 && cost / n < best)
+      {
+        best = cost / n;
+        spot->source[0] = sx;
+        spot->source[1] = sy;
+        found = TRUE;
+      }
+    }
+
+end:
+  dt_free_align(want);
+  return found;
+}
+
+// find the dust spots of the 4 channels image `in` and an area to clone from for
+// each of them. spots that differ in the image `retouched` are dealt with already
+// and left out. writes at most max_spots, strongest first, in pixels of `in`
+static int _dust_detect(const float *const restrict in,
+                        const float *const restrict retouched,
+                        const int width,
+                        const int height,
+                        const float min_depth,
+                        const int max_spots,
+                        rt_dust_spot_t *const out)
+{
+  const size_t npixels = (size_t)width * height;
+  int out_count = 0;
+  GArray *spots = g_array_new(FALSE, TRUE, sizeof(rt_dust_spot_t));
+
+  float *const lum = dt_alloc_align_float(npixels);
+  float *const smooth = dt_alloc_align_float(npixels);
+  float *const blurred = dt_alloc_align_float(3 * npixels);
+  float *const response = dt_alloc_align_float(DUST_SCALES * npixels);
+  if(!lum || !smooth || !blurred || !response) goto end;
+
+  // dust dims the light by a factor, which the logarithm makes independent of
+  // the brightness of the background
+  DT_OMP_FOR()
+  for(size_t k = 0; k < npixels; k++)
+    lum[k] = log2f(MAX((in[4 * k] + in[4 * k + 1] + in[4 * k + 2]) / 3.0f, 1e-3f));
+
+  const float range_max = 100.0f, range_min = -100.0f;
+
+  // difference of gaussians: positive on dark blobs of the size of the scale
+  for(int i = -2; i < DUST_SCALES + 1; i++)
+  {
+    // i == -2 is the slightly smoothed image the candidates are checked on
+    const float sigma = i == -2 ? 1.0f : _dust_radius(i) / M_SQRT2_F;
+    float *const dest = i == -2 ? smooth : blurred + ((i + 1) % 3) * npixels;
+    dt_gaussian_t *g = dt_gaussian_init(width, height, 1, &range_max, &range_min,
+                                        sigma, DT_IOP_GAUSSIAN_ZERO);
+    if(!g) goto end;
+    dt_gaussian_blur(g, lum, dest);
+    dt_gaussian_free(g);
+
+    if(i < 1) continue;
+    const float *const narrow = blurred + ((i - 1) % 3) * npixels;
+    float *const resp = response + (i - 1) * npixels;
+    DT_OMP_FOR_SIMD()
+    for(size_t k = 0; k < npixels; k++)
+      resp[k] = dest[k] - narrow[k];
+  }
+
+  // candidates are the maxima over position and scale
+  for(int scale = 0; scale < DUST_SCALES; scale++)
+    for(int y = 0; y < height; y++)
+      for(int x = 0; x < width; x++)
+      {
+        const float v = response[scale * npixels + (size_t)y * width + x];
+        if(v <= 0.3f * min_depth) continue;
+
+        gboolean is_max = TRUE;
+        for(int s = MAX(scale - 1, 0); is_max && s <= MIN(scale + 1, DUST_SCALES - 1); s++)
+          for(int j = MAX(y - 1, 0); is_max && j <= MIN(y + 1, height - 1); j++)
+            for(int i = MAX(x - 1, 0); is_max && i <= MIN(x + 1, width - 1); i++)
+              is_max = response[s * npixels + (size_t)j * width + i] <= v;
+        if(!is_max) continue;
+
+        const rt_dust_spot_t spot = { .center = { x, y },
+                                      .radius = _dust_radius(scale),
+                                      .strength = v };
+        g_array_append_val(spots, spot);
+      }
+
+  rt_dust_spot_t *const list = (rt_dust_spot_t *)spots->data;
+  const int candidates = spots->len;
+  DT_OMP_PRAGMA(parallel for default(firstprivate) schedule(dynamic, 64))
+  for(int i = 0; i < candidates; i++)
+  {
+    const int scale = roundf(3.0f * log2f(list[i].radius / DUST_MIN_RADIUS));
+    if(!_dust_is_spot(smooth, response + scale * npixels, width, height,
+                      list[i].center[0], list[i].center[1], list[i].radius, min_depth))
+      list[i].strength = 0.0f;
+  }
+
+  // the strongest response wins where candidates overlap
+  qsort(list, candidates, sizeof(rt_dust_spot_t), _dust_compare_strength);
+  int count = 0;
+  for(int i = 0; i < candidates && list[i].strength > 0.0f; i++)
+  {
+    gboolean overlaps = FALSE;
+    for(int j = 0; !overlaps && j < count; j++)
+      overlaps = dt_fast_hypotf(list[i].center[0] - list[j].center[0],
+                                list[i].center[1] - list[j].center[1])
+                 <= list[i].radius + list[j].radius;
+    if(!overlaps) list[count++] = list[i];
+  }
+
+  // all the dust sits at the same distance from the sensor, so the shadows have
+  // similar sizes. blobs of another size are most likely picture content
+  if(count >= 8)
+  {
+    float *const radii = dt_alloc_align_float(count);
+    if(!radii) goto end;
+    for(int i = 0; i < count; i++) radii[i] = list[i].radius;
+    const float typical = _dust_median(radii, count);
+    dt_free_align(radii);
+
+    int kept = 0;
+    for(int i = 0; i < count; i++)
+      if(list[i].radius > 0.6f * typical && list[i].radius < 1.8f * typical)
+        list[kept++] = list[i];
+    count = kept;
+  }
+
+  for(int i = 0; i < count && out_count < max_spots; i++)
+  {
+    const size_t k = 4 * ((size_t)list[i].center[1] * width + (size_t)list[i].center[0]);
+    gboolean done = FALSE;
+    // the tolerance is for the rounding errors of the wavelets decomposition
+    for(int c = 0; c < 3; c++)
+      done |= fabsf(retouched[k + c] - in[k + c]) > 1e-5f;
+    if(!done && _dust_find_source(in, width, height, list, count, i))
+      out[out_count++] = list[i];
+  }
+
+end:
+  dt_free_align(lum);
+  dt_free_align(smooth);
+  dt_free_align(blurred);
+  dt_free_align(response);
+  g_array_free(spots, TRUE);
+  return out_count;
+}
+
+static gboolean rt_dust_requested(dt_iop_module_t *self,
+                                  const dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_retouch_gui_data_t *g = self->gui_data;
+  // only the preview pipe sees the whole image
+  if(!g || !dt_pipe_is_preview(piece->pipe)) return FALSE;
+
+  dt_iop_gui_enter_critical_section(self);
+  const gboolean requested = g->dust_state == DT_IOP_RETOUCH_DUST_REQUESTED;
+  if(requested) g->dust_state = DT_IOP_RETOUCH_DUST_RUNNING;
+  dt_iop_gui_leave_critical_section(self);
+  return requested;
+}
+
+static void rt_process_dust(dt_iop_module_t *self,
+                            dt_dev_pixelpipe_iop_t *piece,
+                            const float *const in,
+                            const float *const retouched,
+                            const dt_iop_roi_t *const roi)
+{
+  dt_iop_retouch_gui_data_t *g = self->gui_data;
+  const dt_iop_retouch_params_t *const p = piece->data;
+
+  int available = 0;
+  for(int i = 0; i < RETOUCH_NO_FORMS; i++)
+    if(!dt_is_valid_maskid(p->rt_forms[i].formid)) available++;
+
+  // raws are still linear here, while other files carry their tone curve, which
+  // lowers the contrast by about its gamma
+  const float min_depth = dt_image_is_ldr(&self->dev->image_storage) ? 0.008f : 0.018f;
+
+  double start = dt_get_debug_wtime();
+  rt_dust_spot_t spots[RETOUCH_NO_FORMS] = { 0 };
+  int count = _dust_detect(in, retouched, roi->width, roi->height, min_depth,
+                           available, spots);
+  dt_print(DT_DEBUG_PERF, "[retouch] found %d dust spots in %dx%d pixels, took %0.04f sec",
+           count, roi->width, roi->height, dt_get_lap_time(&start));
+
+  // shapes are stored relative to the input of the pipe
+  const float iwidth = piece->pipe->iwidth, iheight = piece->pipe->iheight;
+  float *const points = dt_alloc_align_float((size_t)6 * MAX(count, 1));
+  if(points)
+  {
+    for(int i = 0; i < count; i++)
+    {
+      const rt_dust_spot_t *const s = spots + i;
+      float *const pt = points + 6 * i;
+      pt[0] = (s->center[0] + 0.5f + roi->x) / roi->scale;
+      pt[1] = (s->center[1] + 0.5f + roi->y) / roi->scale;
+      pt[2] = (s->source[0] + 0.5f + roi->x) / roi->scale;
+      pt[3] = (s->source[1] + 0.5f + roi->y) / roi->scale;
+      pt[4] = pt[0] + s->radius / roi->scale;
+      pt[5] = pt[1];
+    }
+    if(count && !dt_dev_distort_backtransform_plus(self->dev, piece->pipe, self->iop_order,
+                                                   DT_DEV_TRANSFORM_DIR_BACK_INCL,
+                                                   points, (size_t)3 * count))
+      count = 0;
+    for(int i = 0; i < count; i++)
+    {
+      rt_dust_spot_t *const s = spots + i;
+      const float *const pt = points + 6 * i;
+      s->center[0] = pt[0] / iwidth;
+      s->center[1] = pt[1] / iheight;
+      s->source[0] = pt[2] / iwidth;
+      s->source[1] = pt[3] / iheight;
+      s->radius = dt_fast_hypotf(pt[4] - pt[0], pt[5] - pt[1]) / MIN(iwidth, iheight);
+    }
+  }
+  else
+    count = 0;
+  dt_free_align(points);
+
+  dt_iop_gui_enter_critical_section(self);
+  memcpy(g->dust_spots, spots, sizeof(g->dust_spots));
+  g->dust_count = count;
+  g->dust_state = DT_IOP_RETOUCH_DUST_DONE;
+  dt_iop_gui_leave_critical_section(self);
+}
+
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -4038,6 +4700,9 @@ void process(dt_iop_module_t *self,
 
   // decompose it
   dwt_decompose(dwt_p, rt_process_forms);
+
+  if(rt_dust_requested(self, piece))
+    rt_process_dust(self, piece, ivoid, in_retouch, roi_rt);
 
   dt_aligned_pixel_t levels = { p->preview_levels[0],
                                 p->preview_levels[1],
@@ -4135,6 +4800,40 @@ cl_int rt_process_stats_cl(dt_iop_module_t *self,
 cleanup:
   dt_free_align(src_buffer);
 
+  return err;
+}
+
+static cl_int rt_process_dust_cl(dt_iop_module_t *self,
+                                 dt_dev_pixelpipe_iop_t *piece,
+                                 const int devid,
+                                 cl_mem dev_in,
+                                 cl_mem dev_retouched,
+                                 const dt_iop_roi_t *const roi)
+{
+  cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
+
+  const size_t size = sizeof(float) * 4 * roi->width * roi->height;
+  float *in = dt_alloc_aligned(size);
+  float *retouched = dt_alloc_aligned(size);
+  if(in && retouched)
+    err = dt_opencl_copy_image_to_host(devid, in, dev_in, roi->width, roi->height,
+                                       4 * sizeof(float));
+  if(err == CL_SUCCESS)
+    err = dt_opencl_read_buffer_from_device(devid, retouched, dev_retouched, 0, size, TRUE);
+
+  if(err == CL_SUCCESS)
+    rt_process_dust(self, piece, in, retouched, roi);
+  else
+  {
+    // leave the request to the CPU fallback
+    dt_iop_retouch_gui_data_t *g = self->gui_data;
+    dt_iop_gui_enter_critical_section(self);
+    g->dust_state = DT_IOP_RETOUCH_DUST_REQUESTED;
+    dt_iop_gui_leave_critical_section(self);
+  }
+
+  dt_free_align(in);
+  dt_free_align(retouched);
   return err;
 }
 
@@ -4870,6 +5569,12 @@ int process_cl(dt_iop_module_t *self,
   // decompose it
   err = dwt_decompose_cl(dwt_p, rt_process_forms_cl);
   if(err != CL_SUCCESS) goto cleanup;
+
+  if(rt_dust_requested(self, piece))
+  {
+    err = rt_process_dust_cl(self, piece, devid, dev_in, in_retouch, roi_rt);
+    if(err != CL_SUCCESS) goto cleanup;
+  }
 
   dt_aligned_pixel_t levels = { p->preview_levels[0],
                                 p->preview_levels[1],
